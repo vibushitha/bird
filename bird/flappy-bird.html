@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flappy Bird</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: #1a1a2e;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+
+    canvas {
+      display: block;
+      max-width: 100%;
+      margin: auto;
+      image-rendering: pixelated;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+
+  <script>
+    // ─── Canvas ───────────────────────────────────────────────────────────────────
+    const CANVAS_WIDTH  = 480;
+    const CANVAS_HEIGHT = 640;
+    const GROUND_HEIGHT = 80;
+
+    // ─── Bird ─────────────────────────────────────────────────────────────────────
+    const GRAVITY          = 0.5;   // px/frame²
+    const JUMP_VELOCITY    = -9;    // px/frame (upward)
+    const MAX_FALL_VELOCITY = 12;   // px/frame (downward cap)
+    const BIRD_WIDTH       = 34;
+    const BIRD_HEIGHT      = 24;
+    const BIRD_X           = 80;    // fixed horizontal position
+
+    // ─── Pipes ────────────────────────────────────────────────────────────────────
+    const PIPE_WIDTH           = 60;
+    const PIPE_SPAWN_INTERVAL  = 90;  // frames between spawns
+    const INITIAL_PIPE_SPEED   = 3;   // px/frame
+    const MAX_PIPE_SPEED        = 7;
+    const SPEED_INCREMENT       = 0.5;
+    const INITIAL_GAP_HEIGHT    = 160;
+    const MIN_GAP_HEIGHT        = 100;
+    const GAP_DECREMENT         = 10;
+    const GAP_MARGIN            = 60; // min distance from top/bottom edges
+
+    // ─── Difficulty ───────────────────────────────────────────────────────────────
+    const DIFFICULTY_INTERVAL = 5;   // score points between level-ups
+
+    // ─── Storage keys ─────────────────────────────────────────────────────────────
+    const HS_KEY    = 'flappyHighScore';
+    const SOUND_KEY = 'flappySoundEnabled';
+
+    // ─── Canvas reference ─────────────────────────────────────────────────────────
+    const canvas = document.getElementById('gameCanvas');
+    const ctx    = canvas.getContext('2d');
+    canvas.width  = CANVAS_WIDTH;
+    canvas.height = CANVAS_HEIGHT;
+
+    // ─── Mutable game state ───────────────────────────────────────────────────────
+    let gameState = 'start'; // 'start' | 'playing' | 'paused' | 'gameover'
+
+    let bird = {
+      x: BIRD_X,
+      y: CANVAS_HEIGHT / 2,
+      width: BIRD_WIDTH,
+      height: BIRD_HEIGHT,
+      velocity: 0,
+    };
+
+    let pipes            = [];
+    let score            = 0;
+    let highScore        = 0;
+    let pipeSpeed        = INITIAL_PIPE_SPEED;
+    let gapHeight        = INITIAL_GAP_HEIGHT;
+    let difficultyLevel  = 0;
+    let showDifficultyBanner  = false;
+    let difficultyBannerTimer = 0;
+    let soundEnabled     = true;
+    let frameCount       = 0;
+
+    // Sound toggle button hit-area (top-right corner, set during render)
+    let soundBtnRect = { x: CANVAS_WIDTH - 50, y: 10, w: 40, h: 40 };
+
+    // AudioContext reference (initialised in initAudio)
+    let audioCtx = null;
+
+    // ─── localStorage helpers ─────────────────────────────────────────────────────
+
+    /** Load the persisted high score; returns 0 if unavailable. */
+    function loadHighScore() {
+      try {
+        const val = localStorage.getItem(HS_KEY);
+        return val !== null ? parseInt(val, 10) || 0 : 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+
+    /** Persist the high score if it beats the stored value. */
+    function saveHighScore(newScore) {
+      try {
+        if (newScore > loadHighScore()) {
+          localStorage.setItem(HS_KEY, String(newScore));
+        }
+      } catch (e) { /* ignore */ }
+    }
+
+    /** Load the persisted sound preference; defaults to true. */
+    function loadSoundPreference() {
+      try {
+        const val = localStorage.getItem(SOUND_KEY);
+        return val === null ? true : val === 'true';
+      } catch (e) {
+        return true;
+      }
+    }
+
+    /** Persist the current sound preference. */
+    function saveSoundPreference() {
+      try {
+        localStorage.setItem(SOUND_KEY, String(soundEnabled));
+      } catch (e) { /* ignore */ }
+    }
+
+    // ─── Sound manager ────────────────────────────────────────────────────────────
+
+    /** Initialise the Web Audio API context. Called once on first user interaction. */
+    function initAudio() {
+      if (audioCtx) return; // already initialised
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      } catch (e) {
+        // Web Audio API unavailable — disable sound silently
+        soundEnabled = false;
+        audioCtx = null;
+      }
+    }
+
+    /**
+     * Play a synthesised tone.
+     * @param {'jump'|'score'|'collision'} type
+     */
+    function playSound(type) {
+      if (!soundEnabled || !audioCtx) return;
+      try {
+        const osc  = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        const now = audioCtx.currentTime;
+
+        switch (type) {
+          case 'jump':
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(520, now);
+            osc.frequency.exponentialRampToValueAtTime(780, now + 0.08);
+            gain.gain.setValueAtTime(0.25, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+            osc.start(now);
+            osc.stop(now + 0.12);
+            break;
+          case 'score':
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(880, now);
+            osc.frequency.exponentialRampToValueAtTime(1320, now + 0.1);
+            gain.gain.setValueAtTime(0.3, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+            osc.start(now);
+            osc.stop(now + 0.15);
+            break;
+          case 'collision':
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(220, now);
+            osc.frequency.exponentialRampToValueAtTime(55, now + 0.3);
+            gain.gain.setValueAtTime(0.4, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+            osc.start(now);
+            osc.stop(now + 0.35);
+            break;
+        }
+      } catch (e) { /* ignore audio errors */ }
+    }
+
+    /** Toggle sound on/off and persist the preference. */
+    function toggleSound() {
+      soundEnabled = !soundEnabled;
+      saveSoundPreference();
+    }
+
+    // ─── Bird physics ─────────────────────────────────────────────────────────────
+
+    /** Apply gravity to the bird's velocity, capped at MAX_FALL_VELOCITY. */
+    function applyGravity() {
+      bird.velocity = Math.min(bird.velocity + GRAVITY, MAX_FALL_VELOCITY);
+    }
+
+    /** Apply an upward jump impulse and play the jump sound. */
+    function jump() {
+      bird.velocity = JUMP_VELOCITY;
+      playSound('jump');
+    }
+
+    /** Update the bird's vertical position based on current velocity. */
+    function updateBirdPosition() {
+      bird.y += bird.velocity;
+    }
+
+    // ─── Pipe manager ─────────────────────────────────────────────────────────────
+
+    /**
+     * Spawn a new pipe pair at the right edge of the canvas.
+     * The gap position is randomised within safe bounds.
+     */
+    function spawnPipe() {
+      const maxGapTop = CANVAS_HEIGHT - GROUND_HEIGHT - gapHeight - GAP_MARGIN;
+      const gapTop    = GAP_MARGIN + Math.floor(Math.random() * (maxGapTop - GAP_MARGIN + 1));
+      pipes.push({
+        x:         CANVAS_WIDTH + PIPE_WIDTH,
+        gapTop:    gapTop,
+        gapBottom: gapTop + gapHeight,
+        width:     PIPE_WIDTH,
+        scored:    false,
+      });
+    }
+
+    /**
+     * Move all pipes left, remove off-screen pipes, and spawn new ones
+     * at the configured interval.
+     */
+    function updatePipes() {
+      // Move pipes left
+      for (let i = 0; i < pipes.length; i++) {
+        pipes[i].x -= pipeSpeed;
+      }
+
+      // Remove pipes that have scrolled off the left edge
+      pipes = pipes.filter(p => p.x + p.width >= 0);
+
+      // Spawn a new pipe every PIPE_SPAWN_INTERVAL frames
+      if (frameCount % PIPE_SPAWN_INTERVAL === 0) {
+        spawnPipe();
+      }
+    }
+
+    // ─── Collision detection ──────────────────────────────────────────────────────
+
+    /**
+     * Check AABB collision between the bird and all pipes, ground, and ceiling.
+     * Transitions to 'gameover' and plays the collision sound on hit.
+     * @returns {boolean} true if a collision was detected
+     */
+    function checkCollision() {
+      const bLeft   = bird.x;
+      const bRight  = bird.x + bird.width;
+      const bTop    = bird.y;
+      const bBottom = bird.y + bird.height;
+
+      // Ground collision
+      if (bBottom >= CANVAS_HEIGHT - GROUND_HEIGHT) {
+        gameState = 'gameover';
+        playSound('collision');
+        return true;
+      }
+
+      // Ceiling collision
+      if (bTop <= 0) {
+        gameState = 'gameover';
+        playSound('collision');
+        return true;
+      }
+
+      // Pipe collisions (AABB)
+      for (let i = 0; i < pipes.length; i++) {
+        const p = pipes[i];
+        const pLeft  = p.x;
+        const pRight = p.x + p.width;
+
+        // Only check pipes that overlap horizontally with the bird
+        if (bRight > pLeft && bLeft < pRight) {
+          // Top pipe: from y=0 down to gapTop
+          if (bTop < p.gapTop) {
+            gameState = 'gameover';
+            playSound('collision');
+            return true;
+          }
+          // Bottom pipe: from gapBottom down to ground
+          if (bBottom > p.gapBottom) {
+            gameState = 'gameover';
+            playSound('collision');
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    // ─── Scoring and difficulty ───────────────────────────────────────────────────
+
+    /**
+     * Check each pipe to see if the bird has passed it.
+     * Increments score, plays sound, and triggers difficulty step at milestones.
+     */
+    function updateScore() {
+      for (let i = 0; i < pipes.length; i++) {
+        const p = pipes[i];
+        // Bird has passed the right edge of this pipe and hasn't been scored yet
+        if (!p.scored && bird.x > p.x + p.width) {
+          p.scored = true;
+          score++;
+          playSound('score');
+
+          // Difficulty step at every DIFFICULTY_INTERVAL points
+          if (score % DIFFICULTY_INTERVAL === 0) {
+            pipeSpeed       = Math.min(pipeSpeed + SPEED_INCREMENT, MAX_PIPE_SPEED);
+            gapHeight       = Math.max(gapHeight - GAP_DECREMENT, MIN_GAP_HEIGHT);
+            difficultyLevel++;
+            showDifficultyBanner  = true;
+            difficultyBannerTimer = 120; // show banner for ~2 seconds at 60fps
+          }
+        }
+      }
+    }
+
+    // ─── Renderer ─────────────────────────────────────────────────────────────────
+
+    /** Draw a pipe (top or bottom) with a cap. */
+    function drawPipe(x, y, w, h) {
+      const capH = 16;
+      const capW = w + 8;
+
+      // Pipe body
+      ctx.fillStyle = '#3a9e3a';
+      ctx.fillRect(x, y, w, h);
+
+      // Pipe highlight
+      ctx.fillStyle = '#5cc85c';
+      ctx.fillRect(x + 4, y, 6, h);
+
+      // Pipe cap
+      ctx.fillStyle = '#2d7d2d';
+      if (y === 0) {
+        // Top pipe cap at the bottom
+        ctx.fillRect(x - (capW - w) / 2, y + h - capH, capW, capH);
+      } else {
+        // Bottom pipe cap at the top
+        ctx.fillRect(x - (capW - w) / 2, y, capW, capH);
+      }
+    }
+
+    /** Main render function — called every frame regardless of game state. */
+    function render() {
+      // 1. Clear canvas
+      ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      // 2. Sky gradient background
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT - GROUND_HEIGHT);
+      skyGrad.addColorStop(0, '#70c5ce');
+      skyGrad.addColorStop(1, '#b8e4f0');
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT - GROUND_HEIGHT);
+
+      // 3. Pipes
+      for (let i = 0; i < pipes.length; i++) {
+        const p = pipes[i];
+        // Top pipe
+        drawPipe(p.x, 0, p.width, p.gapTop);
+        // Bottom pipe
+        drawPipe(p.x, p.gapBottom, p.width, CANVAS_HEIGHT - GROUND_HEIGHT - p.gapBottom);
+      }
+
+      // 4. Ground
+      ctx.fillStyle = '#ded895';
+      ctx.fillRect(0, CANVAS_HEIGHT - GROUND_HEIGHT, CANVAS_WIDTH, GROUND_HEIGHT);
+      ctx.fillStyle = '#5d9e3a';
+      ctx.fillRect(0, CANVAS_HEIGHT - GROUND_HEIGHT, CANVAS_WIDTH, 12);
+
+      // 5. Bird (rounded rectangle with eye and wing)
+      const bx = bird.x;
+      const by = bird.y;
+      const bw = bird.width;
+      const bh = bird.height;
+      const angle = Math.max(-0.5, Math.min(bird.velocity * 0.06, 1.2));
+
+      ctx.save();
+      ctx.translate(bx + bw / 2, by + bh / 2);
+      ctx.rotate(angle);
+
+      // Body
+      ctx.fillStyle = '#f5c518';
+      ctx.beginPath();
+      ctx.roundRect(-bw / 2, -bh / 2, bw, bh, 6);
+      ctx.fill();
+
+      // Wing
+      ctx.fillStyle = '#e0a800';
+      ctx.beginPath();
+      ctx.ellipse(-2, 2, 10, 6, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Eye
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(8, -4, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath();
+      ctx.arc(9, -4, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Beak
+      ctx.fillStyle = '#e07800';
+      ctx.beginPath();
+      ctx.moveTo(bw / 2, -1);
+      ctx.lineTo(bw / 2 + 8, 2);
+      ctx.lineTo(bw / 2, 5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+
+      // 6. Score display (top-center, during gameplay and gameover)
+      if (gameState === 'playing' || gameState === 'paused') {
+        ctx.fillStyle = '#fff';
+        ctx.strokeStyle = '#333';
+        ctx.lineWidth = 3;
+        ctx.font = 'bold 36px Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.strokeText(String(score), CANVAS_WIDTH / 2, 52);
+        ctx.fillText(String(score), CANVAS_WIDTH / 2, 52);
+      }
+
+      // 7. Sound toggle button (top-right, always visible)
+      const sb = soundBtnRect;
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath();
+      ctx.roundRect(sb.x, sb.y, sb.w, sb.h, 8);
+      ctx.fill();
+      ctx.font = '22px Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#fff';
+      ctx.fillText(soundEnabled ? '🔊' : '🔇', sb.x + sb.w / 2, sb.y + sb.h / 2 + 8);
+
+      // 8. Difficulty banner
+      if (showDifficultyBanner && difficultyBannerTimer > 0) {
+        const alpha = Math.min(1, difficultyBannerTimer / 30);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = 'rgba(255, 80, 0, 0.85)';
+        ctx.beginPath();
+        ctx.roundRect(CANVAS_WIDTH / 2 - 120, CANVAS_HEIGHT / 2 - 80, 240, 50, 10);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 20px Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`Level ${difficultyLevel}! Speed up!`, CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 48);
+        ctx.globalAlpha = 1;
+        difficultyBannerTimer--;
+        if (difficultyBannerTimer <= 0) showDifficultyBanner = false;
+      }
+
+      // 9. Pause overlay
+      if (gameState === 'paused') {
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 48px Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('PAUSED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 20);
+        ctx.font = '22px Arial, sans-serif';
+        ctx.fillText('Press P to resume', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 24);
+      }
+
+      // 10. Start screen overlay
+      if (gameState === 'start') {
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+        ctx.fillStyle = '#ffe066';
+        ctx.font = 'bold 52px Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.strokeStyle = '#a06000';
+        ctx.lineWidth = 4;
+        ctx.strokeText('Flappy Bird', CANVAS_WIDTH / 2, 180);
+        ctx.fillText('Flappy Bird', CANVAS_WIDTH / 2, 180);
+
+        ctx.fillStyle = '#fff';
+        ctx.font = '22px Arial, sans-serif';
+        ctx.fillText('Tap, click, or press Space', CANVAS_WIDTH / 2, 250);
+        ctx.fillText('to start', CANVAS_WIDTH / 2, 280);
+
+        if (highScore > 0) {
+          ctx.fillStyle = '#ffe066';
+          ctx.font = 'bold 20px Arial, sans-serif';
+          ctx.fillText(`Best: ${highScore}`, CANVAS_WIDTH / 2, 330);
+        }
+      }
+
+      // 11. Game over overlay
+      if (gameState === 'gameover') {
+        ctx.fillStyle = 'rgba(0,0,0,0.55)';
+        ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+        ctx.fillStyle = '#ff4444';
+        ctx.font = 'bold 52px Arial, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.strokeStyle = '#800';
+        ctx.lineWidth = 4;
+        ctx.strokeText('Game Over', CANVAS_WIDTH / 2, 200);
+        ctx.fillText('Game Over', CANVAS_WIDTH / 2, 200);
+
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 28px Arial, sans-serif';
+        ctx.fillText(`Score: ${score}`, CANVAS_WIDTH / 2, 260);
+
+        ctx.fillStyle = '#ffe066';
+        ctx.font = 'bold 22px Arial, sans-serif';
+        ctx.fillText(`Best: ${highScore}`, CANVAS_WIDTH / 2, 298);
+
+        ctx.fillStyle = '#ccc';
+        ctx.font = '20px Arial, sans-serif';
+        ctx.fillText('Tap, click, or press Space', CANVAS_WIDTH / 2, 350);
+        ctx.fillText('to play again', CANVAS_WIDTH / 2, 376);
+      }
+    }
+
+    // ─── State transitions ────────────────────────────────────────────────────────
+
+    /** Reset all mutable game state to initial values for a new session. */
+    function resetGame() {
+      bird.x        = BIRD_X;
+      bird.y        = CANVAS_HEIGHT / 2;
+      bird.velocity = 0;
+
+      pipes              = [];
+      score              = 0;
+      pipeSpeed          = INITIAL_PIPE_SPEED;
+      gapHeight          = INITIAL_GAP_HEIGHT;
+      difficultyLevel    = 0;
+      showDifficultyBanner  = false;
+      difficultyBannerTimer = 0;
+      frameCount         = 0;
+    }
+
+    /** Handle the primary action input (jump / start / restart). */
+    function handlePrimaryInput() {
+      initAudio(); // ensure AudioContext is created on first user gesture
+      if (gameState === 'playing') {
+        jump();
+      } else if (gameState === 'start') {
+        resetGame();
+        gameState = 'playing';
+      } else if (gameState === 'gameover') {
+        resetGame();
+        gameState = 'playing';
+      }
+    }
+
+    // ─── Pause and resume ─────────────────────────────────────────────────────────
+
+    /** Toggle pause state. Only active during gameplay. */
+    function togglePause() {
+      if (gameState === 'playing') {
+        gameState = 'paused';
+      } else if (gameState === 'paused') {
+        gameState = 'playing';
+      }
+    }
+
+    // ─── Input handlers ───────────────────────────────────────────────────────────
+
+    /** Keyboard input handler. */
+    document.addEventListener('keydown', function(e) {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handlePrimaryInput();
+      } else if (e.code === 'KeyP') {
+        togglePause();
+      }
+    });
+
+    /** Mouse click handler on canvas. */
+    canvas.addEventListener('mousedown', function(e) {
+      const rect   = canvas.getBoundingClientRect();
+      const scaleX = CANVAS_WIDTH  / rect.width;
+      const scaleY = CANVAS_HEIGHT / rect.height;
+      const cx     = (e.clientX - rect.left) * scaleX;
+      const cy     = (e.clientY - rect.top)  * scaleY;
+
+      // Check if the sound toggle button was clicked
+      if (cx >= soundBtnRect.x && cx <= soundBtnRect.x + soundBtnRect.w &&
+          cy >= soundBtnRect.y && cy <= soundBtnRect.y + soundBtnRect.h) {
+        initAudio();
+        toggleSound();
+        return;
+      }
+
+      handlePrimaryInput();
+    });
+
+    /** Touch handler on canvas (mobile). */
+    canvas.addEventListener('touchstart', function(e) {
+      e.preventDefault(); // prevent scroll and zoom
+      const rect   = canvas.getBoundingClientRect();
+      const scaleX = CANVAS_WIDTH  / rect.width;
+      const scaleY = CANVAS_HEIGHT / rect.height;
+      const touch  = e.changedTouches[0];
+      const cx     = (touch.clientX - rect.left) * scaleX;
+      const cy     = (touch.clientY - rect.top)  * scaleY;
+
+      // Check if the sound toggle button was tapped
+      if (cx >= soundBtnRect.x && cx <= soundBtnRect.x + soundBtnRect.w &&
+          cy >= soundBtnRect.y && cy <= soundBtnRect.y + soundBtnRect.h) {
+        initAudio();
+        toggleSound();
+        return;
+      }
+
+      handlePrimaryInput();
+    }, { passive: false });
+
+    // ─── Resize handler ───────────────────────────────────────────────────────────
+
+    /** Scale the canvas CSS size to fit the viewport while preserving aspect ratio. */
+    function resizeCanvas() {
+      if (!window.innerWidth || !window.innerHeight) return; // guard against zero dimensions
+      const cssWidth  = Math.min(window.innerWidth, CANVAS_WIDTH);
+      const cssHeight = cssWidth * (CANVAS_HEIGHT / CANVAS_WIDTH);
+      canvas.style.width  = cssWidth  + 'px';
+      canvas.style.height = cssHeight + 'px';
+    }
+
+    window.addEventListener('resize', resizeCanvas);
+    window.addEventListener('orientationchange', resizeCanvas);
+
+    // ─── Game loop ────────────────────────────────────────────────────────────────
+
+    /** Main game loop driven by requestAnimationFrame. */
+    function gameLoop() {
+      if (gameState === 'playing') {
+        applyGravity();
+        updateBirdPosition();
+        updatePipes();
+        if (!checkCollision()) {
+          updateScore();
+        } else {
+          // On collision, save high score
+          if (score > highScore) {
+            highScore = score;
+            saveHighScore(score);
+          }
+        }
+        frameCount++;
+      }
+
+      render();
+      requestAnimationFrame(gameLoop);
+    }
+
+    // ─── Initialisation ───────────────────────────────────────────────────────────
+
+    /** Bootstrap the game on page load. */
+    function init() {
+      highScore    = loadHighScore();
+      soundEnabled = loadSoundPreference();
+      resetGame();
+      gameState = 'start';
+      resizeCanvas();
+      requestAnimationFrame(gameLoop);
+    }
+
+    init();
+  </script>
+</body>
+</html>
